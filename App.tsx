@@ -2111,6 +2111,19 @@ const App: React.FC = () => {
   const [products, setProducts] = useState<Product[]>([]);
   const [suppliers, setSuppliers] = useState<Supplier[]>([]);
   const [transactions, setTransactions] = useState<Transaction[]>([]);
+  const transactionsRef = useRef<Transaction[]>([]);
+  const pendingSyncsRef = useRef<Set<Promise<any>>>(new Set());
+  useEffect(() => {
+    transactionsRef.current = transactions;
+  }, [transactions]);
+
+  const flushPendingSyncs = async (timeoutMs = 8000) => {
+    if (pendingSyncsRef.current.size === 0) return;
+    const allPending = Promise.allSettled(Array.from(pendingSyncsRef.current));
+    const timeout = new Promise<void>(resolve => setTimeout(resolve, timeoutMs));
+    await Promise.race([allPending, timeout]);
+  };
+
   const [qaQuestions, setQaQuestions] = useState<any[]>([]);
 
   const fetchQaQuestions = async () => {
@@ -2313,6 +2326,12 @@ const App: React.FC = () => {
         if (import.meta.env.VITE_SUPABASE_URL && import.meta.env.VITE_SUPABASE_ANON_KEY) {
             try { await saveUserLogToSupabase(newLog); } catch (e) {}
         }
+    }
+    // Ensure any in-flight Supabase updates (e.g., transaction/payment status changes) finish before reloading
+    try {
+      await flushPendingSyncs(8000);
+    } catch (e) {
+      console.warn('Pending sync flush warning on logout:', e);
     }
     setIsLoggedIn(false);
     setCurrentUser(null);
@@ -2740,48 +2759,56 @@ const DUMMY_PURCHASE_ORDERS: PurchaseOrder[] = [];
   }, []);
 
   // Generic helper for Supabase sync
-  const syncToSupabase = async (table: string, data: any) => {
-    try {
-      if (table === 'transactions') {
-          await saveTransactionToSupabase(data);
-      } else if (table === 'products') {
-          await saveProductToSupabase(data);
-      } else if (table === 'purchase_orders') {
-          await savePurchaseOrderToSupabase(data);
-      } else if (table === 'tutorials') {
-          await saveTutorialToSupabase(data);
-      } else if (table === 'customers') {
-          await saveCustomerToSupabase(data);
-      } else if (table === 'suppliers') {
-          await saveSupplierToSupabase(data);
-      } else if (table === 'companies') {
-          await saveCompanyToSupabase(data);
-      } else if (table === 'user_accounts') {
-          const userPayload: any = {
-              id: String(data.id),
-              nama: data.nama,
-              username: data.username,
-              whatsapp: data.whatsapp || '',
-              role: data.role || 'user',
-              permissions: data.permissions || null,
-              company_id: String(data.companyId || data.company_id || '1'),
-              created_at: data.createdAt || data.created_at || new Date().toISOString()
-          };
-          if (data.password) {
-              userPayload.password = data.password;
-          }
-          console.log(`Supabase Sync: Upserting user_account ${data.username} (hasPassword: ${!!data.password})`);
-          const { error } = await withRetry(() => supabase.from('user_accounts').upsert(userPayload));
-          if (error) console.error('Supabase Sync Error [user_accounts]:', error.message);
-      } else {
-          await withRetry(() => supabase.from(table).upsert(data));
+  const syncToSupabase = (table: string, data: any, options?: { skipItems?: boolean }) => {
+    const syncTask = (async () => {
+      try {
+        if (table === 'transactions') {
+            await saveTransactionToSupabase(data, options);
+        } else if (table === 'products') {
+            await saveProductToSupabase(data);
+        } else if (table === 'purchase_orders') {
+            await savePurchaseOrderToSupabase(data);
+        } else if (table === 'tutorials') {
+            await saveTutorialToSupabase(data);
+        } else if (table === 'customers') {
+            await saveCustomerToSupabase(data);
+        } else if (table === 'suppliers') {
+            await saveSupplierToSupabase(data);
+        } else if (table === 'companies') {
+            await saveCompanyToSupabase(data);
+        } else if (table === 'user_accounts') {
+            const userPayload: any = {
+                id: String(data.id),
+                nama: data.nama,
+                username: data.username,
+                whatsapp: data.whatsapp || '',
+                role: data.role || 'user',
+                permissions: data.permissions || null,
+                company_id: String(data.companyId || data.company_id || '1'),
+                created_at: data.createdAt || data.created_at || new Date().toISOString()
+            };
+            if (data.password) {
+                userPayload.password = data.password;
+            }
+            console.log(`Supabase Sync: Upserting user_account ${data.username} (hasPassword: ${!!data.password})`);
+            const { error } = await withRetry(() => supabase.from('user_accounts').upsert(userPayload));
+            if (error) console.error('Supabase Sync Error [user_accounts]:', error.message);
+        } else {
+            await withRetry(() => supabase.from(table).upsert(data));
+        }
+        console.log(`[SupabaseSync] Success syncing ${table}:`, data.id || data.noTrx || data.nama);
+        return { success: true };
+      } catch (err: any) {
+        console.error(`Supabase Sync Exception (${table}):`, err.message || err);
+        return { success: false, error: err.message || String(err) };
       }
-      console.log(`[SupabaseSync] Success syncing ${table}:`, data.id || data.noTrx || data.nama);
-      return { success: true };
-    } catch (err: any) {
-      console.error(`Supabase Sync Exception (${table}):`, err.message || err);
-      return { success: false, error: err.message || String(err) };
-    }
+    })();
+
+    pendingSyncsRef.current.add(syncTask);
+    syncTask.finally(() => {
+      pendingSyncsRef.current.delete(syncTask);
+    });
+    return syncTask;
   };
 
   useEffect(() => {
@@ -2804,29 +2831,9 @@ const DUMMY_PURCHASE_ORDERS: PurchaseOrder[] = [];
     safeSetLocalStorage('mypanca_db_auto_notify_superadmin', autoNotifySuperadmin.toString());
   }, [transactions, customers, products, suppliers, purchaseOrders, deletedItems, appUsers, employees, currentUser, autoNotifyEnabled, autoNotifyDays, autoNotifySuperadmin, isMounted, tutorials, userLogs]);
 
-  // --- NEW: Background Sync to Supabase ---
-  useEffect(() => {
-    if (!isMounted) return;
-    
-    const timeout = setTimeout(async () => {
-      try {
-        await saveAllToSupabase({
-          companies,
-          suppliers,
-          products,
-          customers,
-          transactions,
-          appUsers,
-          purchaseOrders
-        });
-        console.log('Background Sync: Successfully synced to Supabase.');
-      } catch (err) {
-        console.warn('Background Sync: Failed to sync to Supabase - checking connectivity...');
-      }
-    }, 5000); // Sync after 5 seconds of inactivity
-    
-    return () => clearTimeout(timeout);
-  }, [transactions, customers, products, suppliers, purchaseOrders, appUsers, companies]);
+  // Note: Removed blind full-table saveAllToSupabase auto-effect that re-uploaded ~1,800+ rows
+  // on every state change/load (slow and risked overwriting newer cloud changes from other users).
+  // All mutations sync directly via syncToSupabase and flushPendingSyncs runs before logout.
 
   // Recycle Bin Auto Cleanup (30 Days)
   useEffect(() => {
@@ -3048,7 +3055,9 @@ const DUMMY_PURCHASE_ORDERS: PurchaseOrder[] = [];
 
           if (response.ok) {
             for (const rec of salesUpdateRecords[phone]) {
-              newTransactions[rec.i] = { ...rec.t, lastNotifiedAt: rec.lastNotDate };
+              const notifiedTrx = { ...rec.t, lastNotifiedAt: rec.lastNotDate };
+              newTransactions[rec.i] = notifiedTrx;
+              syncToSupabase('transactions', notifiedTrx, { skipItems: true });
               updated = true;
             }
           }
@@ -3850,42 +3859,46 @@ const DUMMY_PURCHASE_ORDERS: PurchaseOrder[] = [];
 
   // Status Change Helpers
   const updateTransactionStatus = (id: string, newStatus: string, extraUpdates = {}) => {
-      let updatedTrx: any = null;
-      setTransactions(prev => prev.map(t => {
-          if (t.id === id) {
-              let updates: any = { ...extraUpdates };
-              // If converting from Penawaran to Progress, generate new invoice number
-              if ((t.statuses || []).includes('Penawaran') && newStatus === 'Progress') {
-                  updates.noTrx = generateInvoiceNumber();
-              }
-              const workflowStatuses = ['Selesai', 'Progress', 'Batal', 'Pengiriman', 'Payment', 'Penawaran', 'Invoice'];
-              const filteredStatuses = (t.statuses || []).filter(s => !workflowStatuses.includes(s));
-              
-              const now = new Date().toLocaleString('id-ID');
-              const actionUserName = currentUser?.nama || "Unknown";
-              const actionUserRole = currentUser?.role || "Admin";
-              const oldStatus = (t.statuses || []).find(s => workflowStatuses.includes(s)) || 'Unknown';
-              
-              const newHistory: EditLog[] = [...(t.editHistory || [])];
-              newHistory.push({
-                  timestamp: now,
-                  user: actionUserName,
-                  role: actionUserRole,
-                  changes: `Status change: ${oldStatus} → ${newStatus}${Object.keys(updates).length > 0 ? `, Updates: ${Object.keys(updates).join(', ')}` : ''}`,
-                  type: 'Transaction',
-                  id: t.id
-              });
+      const baseList = transactionsRef.current.length > 0 ? transactionsRef.current : transactions;
+      const targetTrx = baseList.find(t => t.id === id);
+      if (!targetTrx) return;
 
-              const newTrx = { ...t, statuses: [...filteredStatuses, newStatus], status: newStatus as any, ...updates, editHistory: newHistory };
-              logUserAction('UPDATE', `Mengubah status transaksi ${t.noTrx} menjadi ${newStatus}`, 'Transaction');
-              updatedTrx = newTrx;
-              return newTrx;
-          }
-          return t;
-      }));
-      if (updatedTrx) {
-          syncToSupabase('transactions', updatedTrx);
+      let updates: any = { ...extraUpdates };
+      // If converting from Penawaran to Progress, generate new invoice number
+      if ((targetTrx.statuses || []).includes('Penawaran') && newStatus === 'Progress') {
+          updates.noTrx = generateInvoiceNumber();
       }
+      const workflowStatuses = ['Selesai', 'Progress', 'Batal', 'Pengiriman', 'Payment', 'Penawaran', 'Invoice'];
+      const filteredStatuses = (targetTrx.statuses || []).filter(s => !workflowStatuses.includes(s));
+
+      const now = new Date().toLocaleString('id-ID');
+      const actionUserName = currentUser?.nama || "Unknown";
+      const actionUserRole = currentUser?.role || "Admin";
+      const oldStatus = (targetTrx.statuses || []).find(s => workflowStatuses.includes(s)) || targetTrx.status || 'Unknown';
+
+      const newHistory: EditLog[] = [...(targetTrx.editHistory || [])];
+      newHistory.push({
+          timestamp: now,
+          user: actionUserName,
+          role: actionUserRole,
+          changes: `Status change: ${oldStatus} → ${newStatus}${Object.keys(updates).length > 0 ? `, Updates: ${Object.keys(updates).join(', ')}` : ''}`,
+          type: 'Transaction',
+          id: targetTrx.id
+      });
+
+      const updatedTrx: Transaction = {
+          ...targetTrx,
+          statuses: [...filteredStatuses, newStatus],
+          status: newStatus as any,
+          ...updates,
+          editHistory: newHistory
+      };
+
+      const nextList = baseList.map(t => t.id === id ? updatedTrx : t);
+      transactionsRef.current = nextList;
+      setTransactions(nextList);
+      logUserAction('UPDATE', `Mengubah status transaksi ${targetTrx.noTrx} menjadi ${newStatus}`, 'Transaction');
+      syncToSupabase('transactions', updatedTrx, { skipItems: true });
   };
 
   const handlePrintPenawaran = (t: Transaction) => {
@@ -4260,68 +4273,70 @@ const DUMMY_PURCHASE_ORDERS: PurchaseOrder[] = [];
           message: 'Apakah Anda yakin ingin menyimpan data pembayaran ini?',
           type: 'info',
           onConfirm: () => {
-              let updatedTrx: any = null;
-              setTransactions(prev => prev.map(t => {
-                  if (t.id === currentTrx.id) {
-                      const workflowStatuses = ['Selesai', 'Progress', 'Batal', 'Pengiriman', 'Payment', 'Penawaran'];
-                      const filteredStatuses = (t.statuses || []).filter(s => !workflowStatuses.includes(s));
-                      
-                      const now = new Date().toLocaleString('id-ID');
-                      const actionUserName = currentUser?.nama || 'Unknown';
-                      const actionUserRole = currentUser?.role || 'Admin';
-                      const changes: string[] = [];
-                      if (t.paymentStatus !== currentTrx.paymentStatus) changes.push(`Payment Status: ${t.paymentStatus || '-'} → ${currentTrx.paymentStatus}`);
-                      if (t.pembayaranDiterima !== currentTrx.pembayaranDiterima) changes.push(`Payment Received: ${t.pembayaranDiterima || 0} → ${currentTrx.pembayaranDiterima}`);
-                      
-                      const newHistory: EditLog[] = [...(t.editHistory || [])];
-                      if (changes.length > 0) {
-                          newHistory.push({
-                              timestamp: now,
-                              user: actionUserName,
-                              role: actionUserRole,
-                              changes: changes.join(', '),
-                              type: 'Transaction',
-                              id: t.id
-                          });
-                      }
+              const baseList = transactionsRef.current.length > 0 ? transactionsRef.current : transactions;
+              const targetTrx = baseList.find(t => t.id === currentTrx.id);
+              if (targetTrx) {
+                  const workflowStatuses = ['Selesai', 'Progress', 'Batal', 'Pengiriman', 'Payment', 'Penawaran', 'Invoice'];
+                  const filteredStatuses = (targetTrx.statuses || []).filter(s => !workflowStatuses.includes(s));
 
-                      const newPaymentHistory = [...(t.paymentHistory || [])];
-                      if (additionalPayment > 0) {
+                  const now = new Date().toLocaleString('id-ID');
+                  const actionUserName = currentUser?.nama || 'Unknown';
+                  const actionUserRole = currentUser?.role || 'Admin';
+                  const changes: string[] = [];
+                  if (targetTrx.paymentStatus !== currentTrx.paymentStatus) changes.push(`Payment Status: ${targetTrx.paymentStatus || '-'} → ${currentTrx.paymentStatus}`);
+                  if (targetTrx.pembayaranDiterima !== currentTrx.pembayaranDiterima) changes.push(`Payment Received: ${targetTrx.pembayaranDiterima || 0} → ${currentTrx.pembayaranDiterima}`);
+
+                  const newHistory: EditLog[] = [...(targetTrx.editHistory || [])];
+                  if (changes.length > 0) {
+                      newHistory.push({
+                          timestamp: now,
+                          user: actionUserName,
+                          role: actionUserRole,
+                          changes: changes.join(', '),
+                          type: 'Transaction',
+                          id: targetTrx.id
+                      });
+                  }
+
+                  const newPaymentHistory = [...(targetTrx.paymentHistory || [])];
+                  if (additionalPayment > 0) {
+                      newPaymentHistory.push({
+                          tanggal: new Date().toISOString().split('T')[0],
+                          jumlah: additionalPayment,
+                          keterangan: 'Pembayaran Tambahan'
+                      });
+                  } else if (currentTrx.paymentStatus === 'Lunas' && targetTrx.paymentStatus !== 'Lunas') {
+                      const amount = targetTrx.nilaiProyek - (targetTrx.pembayaranDiterima || 0);
+                      if (amount > 0) {
                           newPaymentHistory.push({
                               tanggal: new Date().toISOString().split('T')[0],
-                              jumlah: additionalPayment,
-                              keterangan: 'Pembayaran Tambahan'
+                              jumlah: amount,
+                              keterangan: 'Pelunasan'
                           });
-                      } else if (currentTrx.paymentStatus === 'Lunas' && t.paymentStatus !== 'Lunas') {
-                          const amount = t.nilaiProyek - (t.pembayaranDiterima || 0);
-                          if (amount > 0) {
-                              newPaymentHistory.push({
-                                  tanggal: new Date().toISOString().split('T')[0],
-                                  jumlah: amount,
-                                  keterangan: 'Pelunasan'
-                              });
-                          }
                       }
-
-                      const newTrx: Transaction = { 
-                          ...t, 
-                          status: 'Pengiriman' as Transaction['status'],
-                          paymentStatus: currentTrx.paymentStatus,
-                          pembayaranDiterima: currentTrx.pembayaranDiterima,
-                          sisaPembayaran: currentTrx.sisaPembayaran,
-                          jatuhTempo: currentTrx.jatuhTempo,
-                          statuses: [...filteredStatuses, 'Pengiriman'],
-                          editHistory: newHistory,
-                          paymentHistory: newPaymentHistory
-                      };
-                      updatedTrx = newTrx;
-                      return newTrx;
                   }
-                  return t;
-              }));
-              
-              if (updatedTrx) {
-                  syncToSupabase('transactions', updatedTrx);
+
+                  const receivedVal = Number(currentTrx.pembayaranDiterima ?? targetTrx.pembayaranDiterima ?? 0);
+                  const remainingVal = currentTrx.paymentStatus === 'Lunas'
+                      ? 0
+                      : Number(currentTrx.sisaPembayaran ?? (targetTrx.nilaiProyek - receivedVal));
+
+                  const updatedTrx: Transaction = {
+                      ...targetTrx,
+                      status: 'Pengiriman' as Transaction['status'],
+                      paymentStatus: currentTrx.paymentStatus,
+                      pembayaranDiterima: receivedVal,
+                      sisaPembayaran: remainingVal,
+                      jatuhTempo: currentTrx.jatuhTempo,
+                      statuses: [...filteredStatuses, 'Pengiriman'],
+                      editHistory: newHistory,
+                      paymentHistory: newPaymentHistory
+                  };
+
+                  const nextList = baseList.map(t => t.id === updatedTrx.id ? updatedTrx : t);
+                  transactionsRef.current = nextList;
+                  setTransactions(nextList);
+                  syncToSupabase('transactions', updatedTrx, { skipItems: true });
               }
               
               setShowDrawer(null);
@@ -4463,11 +4478,18 @@ const DUMMY_PURCHASE_ORDERS: PurchaseOrder[] = [];
             });
         }
 
+        const workflowStatusesForSave = ['Selesai', 'Progress', 'Batal', 'Pengiriman', 'Payment', 'Penawaran', 'Invoice'];
+        const existingStatuses = Array.isArray(currentTrx.statuses) ? currentTrx.statuses : (oldTrx?.statuses || []);
+        const syncedStatuses = currentTrx.status
+            ? [...existingStatuses.filter(s => !workflowStatusesForSave.includes(s)), currentTrx.status]
+            : existingStatuses;
+
         const newTrx = { 
             ...currentTrx, 
             jasaKirim: currentTrx.jasaKirim === 'Lainnya' ? (currentTrx.customJasaKirim || 'Lainnya') : currentTrx.jasaKirim,
             id: currentTrx.id || Date.now().toString(), 
             noTrx: finalNoTrx, 
+            statuses: syncedStatuses,
             nilaiProyek: trxCalculations.grandTotal,
             pembayaranDiterima: currentTrx.pembayaranDiterima || 0,
             sisaPembayaran: trxCalculations.grandTotal - (currentTrx.pembayaranDiterima || 0),
@@ -4475,9 +4497,12 @@ const DUMMY_PURCHASE_ORDERS: PurchaseOrder[] = [];
             editHistory: newHistory,
             companyId: activeCompanyId
         } as Transaction;
-        setTransactions(prev => {
-            return currentTrx.id ? prev.map(t => t.id === newTrx.id ? newTrx : t) : [newTrx, ...prev];
-        });
+        const baseListForSave = transactionsRef.current.length > 0 ? transactionsRef.current : transactions;
+        const nextListForSave = currentTrx.id
+            ? baseListForSave.map(t => t.id === newTrx.id ? newTrx : t)
+            : [newTrx, ...baseListForSave];
+        transactionsRef.current = nextListForSave;
+        setTransactions(nextListForSave);
         syncToSupabase('transactions', newTrx);
         logUserAction(currentTrx.id ? 'UPDATE' : 'CREATE', `${currentTrx.id ? 'Mengubah' : 'Membuat'} transaksi ${newTrx.noTrx}`, 'Transaction');
         if (newTrx.status === 'Invoice') {
@@ -8277,7 +8302,7 @@ const DUMMY_PURCHASE_ORDERS: PurchaseOrder[] = [];
                                                     </button>
                                                 )}
                                                 {canEditCurrentView && (
-                                                    <button onClick={(e) => { e.stopPropagation(); setSuppliers(prev => prev.filter(sup => sup.id !== s.id)); }} className="text-slate-400 hover:text-red-600 transition-colors p-1 rounded-full hover:bg-slate-100 dark:hover:bg-zinc-800"><Trash2 size={18}/></button>
+                                                    <button onClick={(e) => { e.stopPropagation(); handleDelete(s.id); }} className="text-slate-400 hover:text-red-600 transition-colors p-1 rounded-full hover:bg-slate-100 dark:hover:bg-zinc-800"><Trash2 size={18}/></button>
                                                 )}
                                             </div>
                                         </td>
@@ -8322,7 +8347,7 @@ const DUMMY_PURCHASE_ORDERS: PurchaseOrder[] = [];
                                                                 if (po.items && po.items.length > 0) {
                                                                     const poItem = po.items.find(i => i.produkId === p.id);
                                                                     if (poItem) {
-                                                                        return { 
+                                                                        const updProd = { 
                                                                             ...p, 
                                                                             lots: [...(p.lots || []), { 
                                                                                 lot: Date.now() + Math.floor(Math.random() * 1000), 
@@ -8334,9 +8359,11 @@ const DUMMY_PURCHASE_ORDERS: PurchaseOrder[] = [];
                                                                                 tanggal: date 
                                                                             }] 
                                                                         };
+                                                                        syncToSupabase('products', updProd);
+                                                                        return updProd;
                                                                     }
                                                                 } else if (p.id === po.produkId) {
-                                                                    return { 
+                                                                    const updProd = { 
                                                                         ...p, 
                                                                         lots: [...(p.lots || []), { 
                                                                             lot: Date.now(), 
@@ -8348,6 +8375,8 @@ const DUMMY_PURCHASE_ORDERS: PurchaseOrder[] = [];
                                                                             tanggal: date 
                                                                         }] 
                                                                     };
+                                                                    syncToSupabase('products', updProd);
+                                                                    return updProd;
                                                                 }
                                                                 return p;
                                                             }));
@@ -8632,25 +8661,26 @@ const DUMMY_PURCHASE_ORDERS: PurchaseOrder[] = [];
                                                                 onClick={(e) => { 
                                                                     e.stopPropagation(); 
                                                                     confirmAction('Konfirmasi Lunas', 'Apakah Anda yakin ingin menandai transaksi ini sebagai lunas?', () => {
-                                                                     let updatedTrx: any = null;
-  
-                                                                        setTransactions(prev => prev.map(tr => {
-                                                                            if (tr.id === t.id) {
-                                                                                const newTrx = { 
-                                                                                    ...tr, 
-                                                                                    status: tr.status === 'Pengiriman' ? 'Selesai' : tr.status, 
-                                                                                    paymentStatus: 'Lunas', 
-                                                                                    pembayaranDiterima: tr.nilaiProyek, 
-                                                                                    sisaPembayaran: 0 
-                                                                                };
-                                                                                updatedTrx = newTrx;
-                                                                                return newTrx;
-                                                                            }
-                                                                            return tr;
-                                                                        }));
-                                                                        if (updatedTrx) {
-                                                                            syncToSupabase('transactions', updatedTrx);
-                                                                        }
+                                                                        const baseList = transactionsRef.current.length > 0 ? transactionsRef.current : transactions;
+                                                                        const targetTrx = baseList.find(tr => tr.id === t.id);
+                                                                        if (!targetTrx) return;
+                                                                        const nextStatus = targetTrx.status === 'Pengiriman' ? 'Selesai' : targetTrx.status;
+                                                                        const workflowStatuses = ['Selesai', 'Progress', 'Batal', 'Pengiriman', 'Payment', 'Penawaran', 'Invoice'];
+                                                                        const nextStatuses = nextStatus
+                                                                            ? [...(targetTrx.statuses || []).filter(s => !workflowStatuses.includes(s)), nextStatus]
+                                                                            : (targetTrx.statuses || []);
+                                                                        const updatedTrx: Transaction = {
+                                                                            ...targetTrx,
+                                                                            status: nextStatus,
+                                                                            statuses: nextStatuses,
+                                                                            paymentStatus: 'Lunas',
+                                                                            pembayaranDiterima: targetTrx.nilaiProyek,
+                                                                            sisaPembayaran: 0
+                                                                        };
+                                                                        const nextList = baseList.map(tr => tr.id === t.id ? updatedTrx : tr);
+                                                                        transactionsRef.current = nextList;
+                                                                        setTransactions(nextList);
+                                                                        syncToSupabase('transactions', updatedTrx, { skipItems: true });
                                                                     });
                                                                 }} 
                                                                 className="text-slate-400 hover:text-green-600 p-1"
@@ -10827,8 +10857,11 @@ const DUMMY_PURCHASE_ORDERS: PurchaseOrder[] = [];
                                     editHistory: [...(currentTrx.editHistory || []), logEntry]
                                 };
                                 setCurrentTrx(updatedTrx);
-                                setTransactions(prev => prev.map(t => t.id === currentTrx.id ? updatedTrx as Transaction : t));
-                                syncToSupabase('transactions', updatedTrx);
+                                const baseFollowUpList = transactionsRef.current.length > 0 ? transactionsRef.current : transactions;
+                                const nextFollowUpList = baseFollowUpList.map(t => t.id === currentTrx.id ? updatedTrx as Transaction : t);
+                                transactionsRef.current = nextFollowUpList;
+                                setTransactions(nextFollowUpList);
+                                syncToSupabase('transactions', updatedTrx, { skipItems: true });
                                 setShowDrawer('trxDetail');
                                 setEditingFollowUpIdx(null);
                                 setNewFollowUp({tanggal: new Date().toISOString().split('T')[0], keterangan: '', method: 'WhatsApp'});
@@ -11558,32 +11591,26 @@ const DUMMY_PURCHASE_ORDERS: PurchaseOrder[] = [];
                                                         <button
                                                             onClick={() => {
                                                                 confirmAction('Konfirmasi Lunas', 'Apakah Anda yakin ingin menandai transaksi ini sebagai lunas?', () => {
-                                                                    let updatedTrx: any = null;
-                                                                    setTransactions(prev => prev.map(t => {
-                                                                        if (t.id === currentTrx.id) {
-                                                                            const newTrx = {
-                                                                                ...t,
-                                                                                status: (t.status === 'Pengiriman' ? 'Selesai' : t.status) as any,
-                                                                                paymentStatus: 'Lunas' as any,
-                                                                                pembayaranDiterima: t.nilaiProyek,
-                                                                                sisaPembayaran: 0
-                                                                            };
-                                                                            updatedTrx = newTrx;
-                                                                            return newTrx;
-                                                                        }
-                                                                        if (false && t.id === currentTrx.id) {
-                                                                            return { 
-                                                                                ...t, 
-                                                                                status: t.status === 'Pengiriman' ? 'Selesai' : t.status,
-                                                                                paymentStatus: 'Lunas', 
-                                                                                pembayaranDiterima: t.nilaiProyek, 
-                                                                                sisaPembayaran: 0
-                                                                            };
-                                                                        }
-                                                                        return t;
-                                                                    }));
-                                                                    if (updatedTrx) {
-                                                                        syncToSupabase('transactions', updatedTrx);
+                                                                    const baseList = transactionsRef.current.length > 0 ? transactionsRef.current : transactions;
+                                                                    const targetTrx = baseList.find(t => t.id === currentTrx.id);
+                                                                    if (targetTrx) {
+                                                                        const nextStatus = (targetTrx.status === 'Pengiriman' ? 'Selesai' : targetTrx.status) as Transaction['status'];
+                                                                        const workflowStatuses = ['Selesai', 'Progress', 'Batal', 'Pengiriman', 'Payment', 'Penawaran', 'Invoice'];
+                                                                        const nextStatuses = nextStatus
+                                                                            ? [...(targetTrx.statuses || []).filter(s => !workflowStatuses.includes(s)), nextStatus]
+                                                                            : (targetTrx.statuses || []);
+                                                                        const updatedTrx: Transaction = {
+                                                                            ...targetTrx,
+                                                                            status: nextStatus,
+                                                                            statuses: nextStatuses,
+                                                                            paymentStatus: 'Lunas' as any,
+                                                                            pembayaranDiterima: targetTrx.nilaiProyek,
+                                                                            sisaPembayaran: 0
+                                                                        };
+                                                                        const nextList = baseList.map(t => t.id === currentTrx.id ? updatedTrx : t);
+                                                                        transactionsRef.current = nextList;
+                                                                        setTransactions(nextList);
+                                                                        syncToSupabase('transactions', updatedTrx, { skipItems: true });
                                                                     }
                                                                     setShowDrawer(null);
                                                                 });

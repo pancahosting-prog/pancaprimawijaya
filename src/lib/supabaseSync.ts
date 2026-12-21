@@ -147,7 +147,7 @@ export const loadDataFromSupabase = async () => {
     }
 };
 
-export const saveTransactionToSupabase = async (trx: any) => {
+export const saveTransactionToSupabase = async (trx: any, options?: { skipItems?: boolean }) => {
     const { items, ...mainTrx } = trx;
     
     // Sanitize dates (avoid Postgres 22007 invalid input syntax for empty strings)
@@ -155,11 +155,15 @@ export const saveTransactionToSupabase = async (trx: any) => {
         if (!val || typeof val !== 'string' || !val.trim()) return null;
         return val.trim();
     };
+    const toFiniteNumber = (val: any, fallback = 0) => {
+        const num = Number(val);
+        return Number.isFinite(num) ? num : fallback;
+    };
 
     const trxId = mainTrx.id || ('TRX-' + Date.now());
-    const grandTotal = Number(mainTrx.nilaiProyek ?? mainTrx.total ?? 0);
-    const received = Number(mainTrx.pembayaranDiterima ?? mainTrx.pembayaran_diterima ?? 0);
-    const remaining = Number(mainTrx.sisaPembayaran ?? mainTrx.sisa_pembayaran ?? (grandTotal - received));
+    const grandTotal = toFiniteNumber(mainTrx.nilaiProyek ?? mainTrx.total, 0);
+    const received = toFiniteNumber(mainTrx.pembayaranDiterima ?? mainTrx.pembayaran_diterima, 0);
+    const remaining = toFiniteNumber(mainTrx.sisaPembayaran ?? mainTrx.sisa_pembayaran, grandTotal - received);
 
     // 1. Upsert Transaction record
     const { error: trxError } = await withRetry(() => supabase.from('transactions').upsert({
@@ -171,7 +175,7 @@ export const saveTransactionToSupabase = async (trx: any) => {
         nilai_proyek: grandTotal,
         ppn: mainTrx.ppn ?? true,
         ongkir: mainTrx.ongkir ?? false,
-        biaya_ongkir: Number(mainTrx.biayaOngkir ?? mainTrx.biaya_ongkir ?? 0),
+        biaya_ongkir: toFiniteNumber(mainTrx.biayaOngkir ?? mainTrx.biaya_ongkir, 0),
         jasa_kirim: mainTrx.jasaKirim || mainTrx.jasa_kirim || null,
         no_resi: mainTrx.noResi || mainTrx.no_resi || null,
         statuses: Array.isArray(mainTrx.statuses) && mainTrx.statuses.length > 0 ? mainTrx.statuses : [mainTrx.status || 'Invoice'],
@@ -191,23 +195,34 @@ export const saveTransactionToSupabase = async (trx: any) => {
 
     if (trxError) throw trxError;
 
-    // 2. Delete old items and insert new ones
-    if (items && items.length > 0) {
-        await withRetry(() => supabase.from('transaction_items').delete().eq('transaction_id', trxId));
-        
-        const { error: itemsError } = await withRetry(() => supabase.from('transaction_items').upsert(
-            items.map((it: any) => ({
-                id: it.id || `${trxId}_${Math.random().toString(36).substr(2, 9)}`,
-                transaction_id: trxId,
-                produk_id: it.produkId || it.produk_id || null,
-                nama: it.nama || 'Item Transaksi',
-                kode: it.kode || '',
-                harga: Number(it.harga || 0),
-                qty: Number(it.qty || 1),
-                diskon: Number(it.diskon || 0)
-            }))
-        ));
+    // 2. Sync line items only when requested (skip on status/payment-only updates to avoid redundant writes)
+    if (!options?.skipItems && Array.isArray(items) && items.length > 0) {
+        const preparedItems = items.map((it: any) => ({
+            id: it.id || `${trxId}_${Math.random().toString(36).substr(2, 9)}`,
+            transaction_id: trxId,
+            produk_id: it.produkId || it.produk_id || null,
+            nama: it.nama || 'Item Transaksi',
+            kode: it.kode || '',
+            harga: toFiniteNumber(it.harga, 0),
+            qty: toFiniteNumber(it.qty, 1),
+            diskon: toFiniteNumber(it.diskon, 0)
+        }));
+
+        // Upsert first so a transient failure never wipes existing items
+        const { error: itemsError } = await withRetry(() => supabase.from('transaction_items').upsert(preparedItems));
         if (itemsError) throw itemsError;
+
+        const keepIds = new Set(preparedItems.map((it: any) => it.id));
+        const { data: existingRows } = await supabase
+            .from('transaction_items')
+            .select('id')
+            .eq('transaction_id', trxId);
+        const staleIds = (existingRows || [])
+            .map((r: any) => r.id)
+            .filter((id: string) => !keepIds.has(id));
+        if (staleIds.length > 0) {
+            await withRetry(() => supabase.from('transaction_items').delete().in('id', staleIds));
+        }
     }
 };
 
