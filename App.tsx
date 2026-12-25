@@ -2124,6 +2124,49 @@ const App: React.FC = () => {
     await Promise.race([allPending, timeout]);
   };
 
+  const [savingState, setSavingState] = useState<{ active: boolean; message: string }>({ active: false, message: '' });
+  const [saveToast, setSaveToast] = useState<{ type: 'success' | 'error'; message: string } | null>(null);
+  const saveToastTimerRef = useRef<any>(null);
+
+  const showSaveToast = useCallback((type: 'success' | 'error', message: string) => {
+    if (saveToastTimerRef.current) clearTimeout(saveToastTimerRef.current);
+    setSaveToast({ type, message });
+    saveToastTimerRef.current = setTimeout(() => {
+      setSaveToast(null);
+    }, type === 'error' ? 5000 : 3500);
+  }, []);
+
+  const runDbSave = async (
+    message: string,
+    task: () => Promise<{ success: boolean; error?: string }>,
+    options?: {
+      successMessage?: string;
+      onSuccess?: () => void;
+      onError?: (err: string) => void;
+    }
+  ): Promise<boolean> => {
+    setSavingState({ active: true, message });
+    try {
+      const result = await task();
+      if (result && result.success) {
+        options?.onSuccess?.();
+        showSaveToast('success', options?.successMessage || 'Data berhasil tersimpan di database.');
+        return true;
+      }
+      const errMsg = result?.error || 'Gagal menyimpan perubahan ke database.';
+      options?.onError?.(errMsg);
+      showSaveToast('error', `Gagal menyimpan ke database: ${errMsg}`);
+      return false;
+    } catch (err: any) {
+      const errMsg = err?.message || String(err);
+      options?.onError?.(errMsg);
+      showSaveToast('error', `Gagal menyimpan ke database: ${errMsg}`);
+      return false;
+    } finally {
+      setSavingState({ active: false, message: '' });
+    }
+  };
+
   const [qaQuestions, setQaQuestions] = useState<any[]>([]);
 
   const fetchQaQuestions = async () => {
@@ -3348,11 +3391,13 @@ const DUMMY_PURCHASE_ORDERS: PurchaseOrder[] = [];
       const filterByCompany = (item: any) => item.companyId === activeCompanyId;
 
       if (activeView === 'Contacts') {
+          const q = searchTerm.toLowerCase();
           result = customers.filter(c => {
               if (!filterByCompany(c)) return false;
-              const matchesSearch = (c.nama || '').toLowerCase().includes(searchTerm.toLowerCase()) || 
-                                   (c.phone || '').includes(searchTerm) || 
-                                   (c.email && c.email.toLowerCase().includes(searchTerm.toLowerCase()));
+              const matchesSearch = (c.nama || '').toLowerCase().includes(q) || 
+                                   (c.phone || '').toLowerCase().includes(q) || 
+                                   (c.email || '').toLowerCase().includes(q) ||
+                                   (c.keterangan || '').toLowerCase().includes(q);
               const matchesSales = filterSales ? (c.sales || '').trim() === filterSales : true;
               const matchesLead = filterLeadType ? (c.leadType || '').trim() === filterLeadType : true;
               return matchesSearch && matchesSales && matchesLead;
@@ -3886,10 +3931,10 @@ const DUMMY_PURCHASE_ORDERS: PurchaseOrder[] = [];
   };
 
   // Status Change Helpers
-  const updateTransactionStatus = (id: string, newStatus: string, extraUpdates = {}) => {
+  const updateTransactionStatus = async (id: string, newStatus: string, extraUpdates = {}, onSuccess?: () => void) => {
       const baseList = transactionsRef.current.length > 0 ? transactionsRef.current : transactions;
       const targetTrx = baseList.find(t => t.id === id);
-      if (!targetTrx) return;
+      if (!targetTrx) return false;
 
       let updates: any = { ...extraUpdates };
       // If converting from Penawaran to Progress, generate new invoice number
@@ -3922,11 +3967,21 @@ const DUMMY_PURCHASE_ORDERS: PurchaseOrder[] = [];
           editHistory: newHistory
       };
 
-      const nextList = baseList.map(t => t.id === id ? updatedTrx : t);
-      transactionsRef.current = nextList;
-      setTransactions(nextList);
-      logUserAction('UPDATE', `Mengubah status transaksi ${targetTrx.noTrx} menjadi ${newStatus}`, 'Transaction');
-      syncToSupabase('transactions', updatedTrx, { skipItems: true });
+      return runDbSave(
+          `Sedang menyimpan status transaksi ${targetTrx.noTrx}...`,
+          () => syncToSupabase('transactions', updatedTrx, { skipItems: true }),
+          {
+              successMessage: `Status ${targetTrx.noTrx} berhasil diubah ke ${newStatus} dan tersimpan di database.`,
+              onSuccess: () => {
+                  const latestBase = transactionsRef.current.length > 0 ? transactionsRef.current : transactions;
+                  const nextList = latestBase.map(t => t.id === id ? updatedTrx : t);
+                  transactionsRef.current = nextList;
+                  setTransactions(nextList);
+                  logUserAction('UPDATE', `Mengubah status transaksi ${targetTrx.noTrx} menjadi ${newStatus}`, 'Transaction');
+                  onSuccess?.();
+              }
+          }
+      );
   };
 
   const handlePrintPenawaran = (t: Transaction) => {
@@ -4317,77 +4372,84 @@ const DUMMY_PURCHASE_ORDERS: PurchaseOrder[] = [];
           title: 'Konfirmasi Pembayaran',
           message: 'Apakah Anda yakin ingin menyimpan data pembayaran ini?',
           type: 'info',
-          onConfirm: () => {
+          onConfirm: async () => {
+              setConfirmModal(null);
               const baseList = transactionsRef.current.length > 0 ? transactionsRef.current : transactions;
               const targetTrx = baseList.find(t => t.id === currentTrx.id);
-              if (targetTrx) {
-                  const workflowStatuses = ['Selesai', 'Progress', 'Batal', 'Pengiriman', 'Payment', 'Penawaran', 'Invoice'];
-                  const filteredStatuses = (targetTrx.statuses || []).filter(s => !workflowStatuses.includes(s));
+              if (!targetTrx) return;
 
-                  const now = new Date().toLocaleString('id-ID');
-                  const actionUserName = currentUser?.nama || 'Unknown';
-                  const actionUserRole = currentUser?.role || 'Admin';
-                  const changes: string[] = [];
-                  if (targetTrx.paymentStatus !== currentTrx.paymentStatus) changes.push(`Payment Status: ${targetTrx.paymentStatus || '-'} → ${currentTrx.paymentStatus}`);
-                  if (targetTrx.pembayaranDiterima !== currentTrx.pembayaranDiterima) changes.push(`Payment Received: ${targetTrx.pembayaranDiterima || 0} → ${currentTrx.pembayaranDiterima}`);
+              const workflowStatuses = ['Selesai', 'Progress', 'Batal', 'Pengiriman', 'Payment', 'Penawaran', 'Invoice'];
+              const filteredStatuses = (targetTrx.statuses || []).filter(s => !workflowStatuses.includes(s));
 
-                  const newHistory: EditLog[] = [...(targetTrx.editHistory || [])];
-                  if (changes.length > 0) {
-                      newHistory.push({
-                          timestamp: now,
-                          user: actionUserName,
-                          role: actionUserRole,
-                          changes: changes.join(', '),
-                          type: 'Transaction',
-                          id: targetTrx.id
-                      });
-                  }
+              const now = new Date().toLocaleString('id-ID');
+              const actionUserName = currentUser?.nama || 'Unknown';
+              const actionUserRole = currentUser?.role || 'Admin';
+              const changes: string[] = [];
+              if (targetTrx.paymentStatus !== currentTrx.paymentStatus) changes.push(`Payment Status: ${targetTrx.paymentStatus || '-'} → ${currentTrx.paymentStatus}`);
+              if (targetTrx.pembayaranDiterima !== currentTrx.pembayaranDiterima) changes.push(`Payment Received: ${targetTrx.pembayaranDiterima || 0} → ${currentTrx.pembayaranDiterima}`);
 
-                  const newPaymentHistory = [...(targetTrx.paymentHistory || [])];
-                  if (additionalPayment > 0) {
+              const newHistory: EditLog[] = [...(targetTrx.editHistory || [])];
+              if (changes.length > 0) {
+                  newHistory.push({
+                      timestamp: now,
+                      user: actionUserName,
+                      role: actionUserRole,
+                      changes: changes.join(', '),
+                      type: 'Transaction',
+                      id: targetTrx.id
+                  });
+              }
+
+              const newPaymentHistory = [...(targetTrx.paymentHistory || [])];
+              if (additionalPayment > 0) {
+                  newPaymentHistory.push({
+                      tanggal: new Date().toISOString().split('T')[0],
+                      jumlah: additionalPayment,
+                      keterangan: 'Pembayaran Tambahan'
+                  });
+              } else if (currentTrx.paymentStatus === 'Lunas' && targetTrx.paymentStatus !== 'Lunas') {
+                  const amount = targetTrx.nilaiProyek - (targetTrx.pembayaranDiterima || 0);
+                  if (amount > 0) {
                       newPaymentHistory.push({
                           tanggal: new Date().toISOString().split('T')[0],
-                          jumlah: additionalPayment,
-                          keterangan: 'Pembayaran Tambahan'
+                          jumlah: amount,
+                          keterangan: 'Pelunasan'
                       });
-                  } else if (currentTrx.paymentStatus === 'Lunas' && targetTrx.paymentStatus !== 'Lunas') {
-                      const amount = targetTrx.nilaiProyek - (targetTrx.pembayaranDiterima || 0);
-                      if (amount > 0) {
-                          newPaymentHistory.push({
-                              tanggal: new Date().toISOString().split('T')[0],
-                              jumlah: amount,
-                              keterangan: 'Pelunasan'
-                          });
+                  }
+              }
+
+              const receivedVal = Number(currentTrx.pembayaranDiterima ?? targetTrx.pembayaranDiterima ?? 0);
+              const remainingVal = currentTrx.paymentStatus === 'Lunas'
+                  ? 0
+                  : Number(currentTrx.sisaPembayaran ?? (targetTrx.nilaiProyek - receivedVal));
+
+              const updatedTrx: Transaction = {
+                  ...targetTrx,
+                  status: 'Pengiriman' as Transaction['status'],
+                  paymentStatus: currentTrx.paymentStatus,
+                  pembayaranDiterima: receivedVal,
+                  sisaPembayaran: remainingVal,
+                  jatuhTempo: currentTrx.jatuhTempo,
+                  statuses: [...filteredStatuses, 'Pengiriman'],
+                  editHistory: newHistory,
+                  paymentHistory: newPaymentHistory
+              };
+
+              await runDbSave(
+                  `Sedang menyimpan data pembayaran ${targetTrx.noTrx}...`,
+                  () => syncToSupabase('transactions', updatedTrx, { skipItems: true }),
+                  {
+                      successMessage: `Pembayaran ${targetTrx.noTrx} berhasil tersimpan di database.`,
+                      onSuccess: () => {
+                          const latestBase = transactionsRef.current.length > 0 ? transactionsRef.current : transactions;
+                          const nextList = latestBase.map(t => t.id === updatedTrx.id ? updatedTrx : t);
+                          transactionsRef.current = nextList;
+                          setTransactions(nextList);
+                          setShowDrawer(null);
+                          setActiveView('Pengiriman');
                       }
                   }
-
-                  const receivedVal = Number(currentTrx.pembayaranDiterima ?? targetTrx.pembayaranDiterima ?? 0);
-                  const remainingVal = currentTrx.paymentStatus === 'Lunas'
-                      ? 0
-                      : Number(currentTrx.sisaPembayaran ?? (targetTrx.nilaiProyek - receivedVal));
-
-                  const updatedTrx: Transaction = {
-                      ...targetTrx,
-                      status: 'Pengiriman' as Transaction['status'],
-                      paymentStatus: currentTrx.paymentStatus,
-                      pembayaranDiterima: receivedVal,
-                      sisaPembayaran: remainingVal,
-                      jatuhTempo: currentTrx.jatuhTempo,
-                      statuses: [...filteredStatuses, 'Pengiriman'],
-                      editHistory: newHistory,
-                      paymentHistory: newPaymentHistory
-                  };
-
-                  const nextList = baseList.map(t => t.id === updatedTrx.id ? updatedTrx : t);
-                  transactionsRef.current = nextList;
-                  setTransactions(nextList);
-                  syncToSupabase('transactions', updatedTrx, { skipItems: true });
-              }
-              
-              setShowDrawer(null);
-              // Redirect to Pengiriman as requested
-              setActiveView('Pengiriman');
-              setConfirmModal(null);
+              );
           }
       });
   };
@@ -4542,19 +4604,27 @@ const DUMMY_PURCHASE_ORDERS: PurchaseOrder[] = [];
             editHistory: newHistory,
             companyId: activeCompanyId
         } as Transaction;
-        const baseListForSave = transactionsRef.current.length > 0 ? transactionsRef.current : transactions;
-        const nextListForSave = currentTrx.id
-            ? baseListForSave.map(t => t.id === newTrx.id ? newTrx : t)
-            : [newTrx, ...baseListForSave];
-        transactionsRef.current = nextListForSave;
-        setTransactions(nextListForSave);
-        syncToSupabase('transactions', newTrx);
-        logUserAction(currentTrx.id ? 'UPDATE' : 'CREATE', `${currentTrx.id ? 'Mengubah' : 'Membuat'} transaksi ${newTrx.noTrx}`, 'Transaction');
-        if (newTrx.status === 'Invoice') {
-            setActiveView('Invoice');
-        }
-        setShowDrawer(null);
         setConfirmModal(null);
+        runDbSave(
+            `Sedang menyimpan transaksi ${newTrx.noTrx}...`,
+            () => syncToSupabase('transactions', newTrx),
+            {
+                successMessage: `Transaksi ${newTrx.noTrx} berhasil tersimpan di database.`,
+                onSuccess: () => {
+                    const baseListForSave = transactionsRef.current.length > 0 ? transactionsRef.current : transactions;
+                    const nextListForSave = currentTrx.id
+                        ? baseListForSave.map(t => t.id === newTrx.id ? newTrx : t)
+                        : [newTrx, ...baseListForSave];
+                    transactionsRef.current = nextListForSave;
+                    setTransactions(nextListForSave);
+                    logUserAction(currentTrx.id ? 'UPDATE' : 'CREATE', `${currentTrx.id ? 'Mengubah' : 'Membuat'} transaksi ${newTrx.noTrx}`, 'Transaction');
+                    if (newTrx.status === 'Invoice') {
+                        setActiveView('Invoice');
+                    }
+                    setShowDrawer(null);
+                }
+            }
+        );
       }
     });
   };
@@ -4570,9 +4640,10 @@ const DUMMY_PURCHASE_ORDERS: PurchaseOrder[] = [];
          message: 'Apakah Anda yakin ingin menyimpan nomor resi ini?',
          type: 'info',
          onConfirm: () => {
-             updateTransactionStatus(currentTrx.id!, 'Pengiriman', { noResi: currentTrx.noResi });
-             setShowDrawer(null);
              setConfirmModal(null);
+             updateTransactionStatus(currentTrx.id!, 'Pengiriman', { noResi: currentTrx.noResi }, () => {
+                 setShowDrawer(null);
+             });
          }
      });
   }
@@ -4657,12 +4728,18 @@ const DUMMY_PURCHASE_ORDERS: PurchaseOrder[] = [];
                 } as Customer;
             }
 
-            setCustomers(prev => {
-                return currentCust.id ? prev.map(c => c.id === newCust.id ? newCust : c) : [...prev, newCust];
-            });
-            syncToSupabase('customers', newCust);
-            setShowDrawer(null);
             setConfirmModal(null);
+            runDbSave(
+                `Sedang menyimpan data kontak ${newCust.nama}...`,
+                () => syncToSupabase('customers', newCust),
+                {
+                    successMessage: `Kontak ${newCust.nama} berhasil tersimpan di database.`,
+                    onSuccess: () => {
+                        setCustomers(prev => currentCust.id ? prev.map(c => c.id === newCust.id ? newCust : c) : [...prev, newCust]);
+                        setShowDrawer(null);
+                    }
+                }
+            );
         } catch (error) {
             console.error("Error saving customer:", error);
             setConfirmModal(null);
@@ -4813,14 +4890,19 @@ const DUMMY_PURCHASE_ORDERS: PurchaseOrder[] = [];
             }
         }
 
-        setProducts(prev => {
-            const result = currentProd.id ? prev.map(p => p.id === newProd.id ? newProd : p) : [...prev, newProd];
-            syncToSupabase('products', newProd);
-            return result;
-        });
-        setShowDrawer(null);
-        setTempStock({stock: 0, hpp: 0, hargaJual: 0, supplierId: ''});
         setConfirmModal(null);
+        runDbSave(
+            `Sedang menyimpan data produk ${newProd.nama}...`,
+            () => syncToSupabase('products', newProd),
+            {
+                successMessage: `Produk ${newProd.nama} berhasil tersimpan di database.`,
+                onSuccess: () => {
+                    setProducts(prev => currentProd.id ? prev.map(p => p.id === newProd.id ? newProd : p) : [...prev, newProd]);
+                    setShowDrawer(null);
+                    setTempStock({stock: 0, hpp: 0, hargaJual: 0, supplierId: ''});
+                }
+            }
+        );
       }
     });
   };
@@ -4837,14 +4919,19 @@ const DUMMY_PURCHASE_ORDERS: PurchaseOrder[] = [];
             return;
         }
         const newSupp = { ...currentSupp, kode: currentSupp.kode || generateSupplierCode(), id: currentSupp.id || Date.now().toString(), companyId: activeCompanyId } as Supplier;
-        setSuppliers(p => {
-            const result = currentSupp.id ? p.map(s => s.id === newSupp.id ? newSupp : s) : [...p, newSupp];
-            syncToSupabase('suppliers', newSupp);
-            return result;
-        });
-        setCurrentSupp({});
-        setShowDrawer(null); 
         setConfirmModal(null);
+        runDbSave(
+            `Sedang menyimpan data supplier ${newSupp.nama}...`,
+            () => syncToSupabase('suppliers', newSupp),
+            {
+                successMessage: `Supplier ${newSupp.nama} berhasil tersimpan di database.`,
+                onSuccess: () => {
+                    setSuppliers(p => currentSupp.id ? p.map(s => s.id === newSupp.id ? newSupp : s) : [...p, newSupp]);
+                    setCurrentSupp({});
+                    setShowDrawer(null);
+                }
+            }
+        );
       }
     });
   };
@@ -4887,22 +4974,25 @@ const DUMMY_PURCHASE_ORDERS: PurchaseOrder[] = [];
           createdAt: currentAppUser.createdAt || new Date().toISOString(),
           companyId: activeCompanyId
         } as UserAccount;
-        setAppUsers(p => {
-            const result = currentAppUser.id ? p.map(u => u.id === newUser.id ? newUser : u) : [...p, newUser];
-            syncToSupabase('user_accounts', newUser);
-            
-            // If editing own profile, update session
-            if (currentUser && currentUser.id === newUser.id) {
-                console.log('Syncing current session with updated user profile.');
-                setCurrentUser(newUser);
-                localStorage.setItem('mypanca_current_user', JSON.stringify(newUser));
-            }
-            
-            return result;
-        });
-        setCurrentAppUser({});
-        setShowDrawer(null); 
         setConfirmModal(null);
+        runDbSave(
+            `Sedang menyimpan data user ${newUser.nama}...`,
+            () => syncToSupabase('user_accounts', newUser),
+            {
+                successMessage: `User ${newUser.nama} berhasil tersimpan di database.`,
+                onSuccess: () => {
+                    setAppUsers(p => currentAppUser.id ? p.map(u => u.id === newUser.id ? newUser : u) : [...p, newUser]);
+                    // If editing own profile, update session
+                    if (currentUser && currentUser.id === newUser.id) {
+                        console.log('Syncing current session with updated user profile.');
+                        setCurrentUser(newUser);
+                        localStorage.setItem('mypanca_current_user', JSON.stringify(newUser));
+                    }
+                    setCurrentAppUser({});
+                    setShowDrawer(null);
+                }
+            }
+        );
       }
     });
   };
@@ -4925,16 +5015,21 @@ const DUMMY_PURCHASE_ORDERS: PurchaseOrder[] = [];
           id: isEdit ? currentCompanyEdit.id : Date.now().toString()
         } as Company;
         
-        setCompanies(prev => {
-            const result = isEdit ? prev.map(c => c.id === newCompany.id ? newCompany : c) : [...prev, newCompany];
-            syncToSupabase('companies', newCompany);
-            return result;
-        });
-        setShowModal(null);
         setConfirmModal(null);
-        setCurrentCompanyEdit({});
-        setShowSaveSuccess(true);
-        setTimeout(() => setShowSaveSuccess(false), 3000);
+        runDbSave(
+            `Sedang menyimpan data perusahaan ${newCompany.nama}...`,
+            () => syncToSupabase('companies', newCompany),
+            {
+                successMessage: `Perusahaan ${newCompany.nama} berhasil tersimpan di database.`,
+                onSuccess: () => {
+                    setCompanies(prev => isEdit ? prev.map(c => c.id === newCompany.id ? newCompany : c) : [...prev, newCompany]);
+                    setShowModal(null);
+                    setCurrentCompanyEdit({});
+                    setShowSaveSuccess(true);
+                    setTimeout(() => setShowSaveSuccess(false), 3000);
+                }
+            }
+        );
       }
     });
   };
@@ -5485,7 +5580,7 @@ const DUMMY_PURCHASE_ORDERS: PurchaseOrder[] = [];
                             <Search className="absolute left-2.5 top-1/2 -translate-y-1/2 text-muted-foreground" size={14} />
                             <input 
                                 type="text"
-                                placeholder={`Cari di ${activeView}...`}
+                                placeholder={activeView === 'Contacts' ? 'Cari nama, telepon, email, atau keterangan...' : `Cari di ${activeView}...`}
                                 value={searchTerm}
                                 onChange={(e) => setSearchTerm(e.target.value)}
                                 className="w-full bg-background border border-input rounded-md pl-8 pr-7 py-1.5 text-xs text-foreground placeholder:text-muted-foreground focus:outline-none focus:ring-1 focus:ring-ring transition-colors"
@@ -8041,8 +8136,9 @@ const DUMMY_PURCHASE_ORDERS: PurchaseOrder[] = [];
                                                                 return;
                                                             }
                                                             confirmAction('Konfirmasi Selesai', 'Apakah Anda yakin ingin menandai transaksi ini sebagai selesai?', () => {
-                                                                updateTransactionStatus(item.id, 'Selesai');
-                                                                setActiveView('Pesanan Selesai');
+                                                                updateTransactionStatus(item.id, 'Selesai', {}, () => {
+                                                                    setActiveView('Pesanan Selesai');
+                                                                });
                                                             });
                                                         }} className="text-green-600 hover:bg-green-50 p-1 rounded-md transition-colors"><CheckCircle size={14}/></button>
                                                         <button onClick={(e) => { e.stopPropagation(); setCurrentTrx(item); setShowDrawer('inputResi'); }} className="text-blue-600 hover:bg-blue-50 p-1 rounded-md transition-colors" title="Input Resi">
@@ -8864,8 +8960,9 @@ const DUMMY_PURCHASE_ORDERS: PurchaseOrder[] = [];
                                                                     });
                                                                     return;
                                                                 }
-                                                                updateTransactionStatus(t.id, 'Selesai');
-                                                                setActiveView('Pesanan Selesai');
+                                                                updateTransactionStatus(t.id, 'Selesai', {}, () => {
+                                                                    setActiveView('Pesanan Selesai');
+                                                                });
                                                             }} className="text-slate-400 hover:text-green-600 p-1"><CheckCircle size={16}/></button>
                                                          )}
                                                          {canEditCurrentView && (
@@ -8915,10 +9012,19 @@ const DUMMY_PURCHASE_ORDERS: PurchaseOrder[] = [];
                                                                             pembayaranDiterima: targetTrx.nilaiProyek,
                                                                             sisaPembayaran: 0
                                                                         };
-                                                                        const nextList = baseList.map(tr => tr.id === t.id ? updatedTrx : tr);
-                                                                        transactionsRef.current = nextList;
-                                                                        setTransactions(nextList);
-                                                                        syncToSupabase('transactions', updatedTrx, { skipItems: true });
+                                                                        runDbSave(
+                                                                            `Sedang menyimpan pelunasan ${targetTrx.noTrx}...`,
+                                                                            () => syncToSupabase('transactions', updatedTrx, { skipItems: true }),
+                                                                            {
+                                                                                successMessage: `Transaksi ${targetTrx.noTrx} berhasil ditandai Lunas di database.`,
+                                                                                onSuccess: () => {
+                                                                                    const latestBase = transactionsRef.current.length > 0 ? transactionsRef.current : transactions;
+                                                                                    const nextList = latestBase.map(tr => tr.id === t.id ? updatedTrx : tr);
+                                                                                    transactionsRef.current = nextList;
+                                                                                    setTransactions(nextList);
+                                                                                }
+                                                                            }
+                                                                        );
                                                                     });
                                                                 }} 
                                                                 className="text-slate-400 hover:text-green-600 p-1"
@@ -9010,8 +9116,9 @@ const DUMMY_PURCHASE_ORDERS: PurchaseOrder[] = [];
                                                             return;
                                                         }
                                                         confirmAction('Konfirmasi Selesai', 'Apakah Anda yakin ingin menandai transaksi ini sebagai selesai?', () => {
-                                                            updateTransactionStatus(t.id, 'Selesai');
-                                                            setActiveView('Pesanan Selesai');
+                                                            updateTransactionStatus(t.id, 'Selesai', {}, () => {
+                                                                setActiveView('Pesanan Selesai');
+                                                            });
                                                         });
                                                     }} className="px-2 py-1 text-xs font-bold text-white bg-green-500 rounded hover:bg-green-600 flex items-center gap-1">
                                                         <CheckCircle size={12}/> Selesai
@@ -11094,16 +11201,24 @@ const DUMMY_PURCHASE_ORDERS: PurchaseOrder[] = [];
                                     followUps: updatedFollowUps,
                                     editHistory: [...(currentTrx.editHistory || []), logEntry]
                                 };
-                                setCurrentTrx(updatedTrx);
-                                const baseFollowUpList = transactionsRef.current.length > 0 ? transactionsRef.current : transactions;
-                                const nextFollowUpList = baseFollowUpList.map(t => t.id === currentTrx.id ? updatedTrx as Transaction : t);
-                                transactionsRef.current = nextFollowUpList;
-                                setTransactions(nextFollowUpList);
-                                syncToSupabase('transactions', updatedTrx, { skipItems: true });
-                                setShowDrawer('trxDetail');
-                                setEditingFollowUpIdx(null);
-                                setNewFollowUp({tanggal: new Date().toISOString().split('T')[0], keterangan: '', method: 'WhatsApp'});
                                 setConfirmModal(null);
+                                runDbSave(
+                                    `Sedang menyimpan follow-up ${currentTrx.noTrx || ''}...`,
+                                    () => syncToSupabase('transactions', updatedTrx, { skipItems: true }),
+                                    {
+                                        successMessage: 'Follow-up berhasil tersimpan di database.',
+                                        onSuccess: () => {
+                                            setCurrentTrx(updatedTrx);
+                                            const baseFollowUpList = transactionsRef.current.length > 0 ? transactionsRef.current : transactions;
+                                            const nextFollowUpList = baseFollowUpList.map(t => t.id === currentTrx.id ? updatedTrx as Transaction : t);
+                                            transactionsRef.current = nextFollowUpList;
+                                            setTransactions(nextFollowUpList);
+                                            setShowDrawer('trxDetail');
+                                            setEditingFollowUpIdx(null);
+                                            setNewFollowUp({tanggal: new Date().toISOString().split('T')[0], keterangan: '', method: 'WhatsApp'});
+                                        }
+                                    }
+                                );
                             }
                         });
                     }} className="flex-1 bg-violet-600 text-white p-2 rounded-lg font-bold text-xs uppercase tracking-widest shadow-lg shadow-violet-200">
@@ -11743,8 +11858,9 @@ const DUMMY_PURCHASE_ORDERS: PurchaseOrder[] = [];
                                                                     return;
                                                                 }
                                                                 confirmAction('Konfirmasi Selesai', 'Apakah Anda yakin ingin menandai transaksi ini sebagai selesai?', () => {
-                                                                    updateTransactionStatus(currentTrx.id, 'Selesai', { paymentStatus: currentTrx.paymentStatus });
-                                                                    setShowDrawer(null);
+                                                                    updateTransactionStatus(currentTrx.id, 'Selesai', { paymentStatus: currentTrx.paymentStatus }, () => {
+                                                                        setShowDrawer(null);
+                                                                    });
                                                                 });
                                                             }}
                                                             className="col-span-2 bg-green-600 hover:bg-green-700 text-white text-[10px] font-black uppercase tracking-widest py-2.5 rounded-lg transition-all shadow-lg shadow-green-100 flex items-center justify-center gap-2"
@@ -11768,9 +11884,10 @@ const DUMMY_PURCHASE_ORDERS: PurchaseOrder[] = [];
                                                     {canEditCurrentView && (
                                                         <button
                                                             onClick={() => {
-                                                                updateTransactionStatus(currentTrx.id, 'Payment');
-                                                                setActiveView('Pembayaran');
-                                                                setShowDrawer(null);
+                                                                updateTransactionStatus(currentTrx.id, 'Payment', {}, () => {
+                                                                    setActiveView('Pembayaran');
+                                                                    setShowDrawer(null);
+                                                                });
                                                             }}
                                                             className="col-span-2 bg-green-600 hover:bg-green-700 text-white text-[10px] font-black uppercase tracking-widest py-2.5 rounded-lg transition-all shadow-lg shadow-green-100 flex items-center justify-center gap-2"
                                                         >
@@ -11793,9 +11910,10 @@ const DUMMY_PURCHASE_ORDERS: PurchaseOrder[] = [];
                                                     <button
                                                         onClick={() => {
                                                             confirmAction('Proses Pengiriman', 'Apakah Anda yakin ingin memproses pengiriman untuk pesanan ini?', () => {
-                                                                updateTransactionStatus(currentTrx.id!, 'Pengiriman');
-                                                                setActiveView('Pengiriman');
-                                                                setShowDrawer(null);
+                                                                updateTransactionStatus(currentTrx.id!, 'Pengiriman', {}, () => {
+                                                                    setActiveView('Pengiriman');
+                                                                    setShowDrawer(null);
+                                                                });
                                                             }, 'info');
                                                         }}
                                                         className="col-span-2 md:col-span-1 bg-green-600 hover:bg-green-700 text-white text-[10px] font-black uppercase tracking-widest py-2.5 rounded-lg transition-all shadow-lg shadow-green-100 flex items-center justify-center gap-2"
@@ -11831,26 +11949,34 @@ const DUMMY_PURCHASE_ORDERS: PurchaseOrder[] = [];
                                                                 confirmAction('Konfirmasi Lunas', 'Apakah Anda yakin ingin menandai transaksi ini sebagai lunas?', () => {
                                                                     const baseList = transactionsRef.current.length > 0 ? transactionsRef.current : transactions;
                                                                     const targetTrx = baseList.find(t => t.id === currentTrx.id);
-                                                                    if (targetTrx) {
-                                                                        const nextStatus = (targetTrx.status === 'Pengiriman' ? 'Selesai' : targetTrx.status) as Transaction['status'];
-                                                                        const workflowStatuses = ['Selesai', 'Progress', 'Batal', 'Pengiriman', 'Payment', 'Penawaran', 'Invoice'];
-                                                                        const nextStatuses = nextStatus
-                                                                            ? [...(targetTrx.statuses || []).filter(s => !workflowStatuses.includes(s)), nextStatus]
-                                                                            : (targetTrx.statuses || []);
-                                                                        const updatedTrx: Transaction = {
-                                                                            ...targetTrx,
-                                                                            status: nextStatus,
-                                                                            statuses: nextStatuses,
-                                                                            paymentStatus: 'Lunas' as any,
-                                                                            pembayaranDiterima: targetTrx.nilaiProyek,
-                                                                            sisaPembayaran: 0
-                                                                        };
-                                                                        const nextList = baseList.map(t => t.id === currentTrx.id ? updatedTrx : t);
-                                                                        transactionsRef.current = nextList;
-                                                                        setTransactions(nextList);
-                                                                        syncToSupabase('transactions', updatedTrx, { skipItems: true });
-                                                                    }
-                                                                    setShowDrawer(null);
+                                                                    if (!targetTrx) return;
+                                                                    const nextStatus = (targetTrx.status === 'Pengiriman' ? 'Selesai' : targetTrx.status) as Transaction['status'];
+                                                                    const workflowStatuses = ['Selesai', 'Progress', 'Batal', 'Pengiriman', 'Payment', 'Penawaran', 'Invoice'];
+                                                                    const nextStatuses = nextStatus
+                                                                        ? [...(targetTrx.statuses || []).filter(s => !workflowStatuses.includes(s)), nextStatus]
+                                                                        : (targetTrx.statuses || []);
+                                                                    const updatedTrx: Transaction = {
+                                                                        ...targetTrx,
+                                                                        status: nextStatus,
+                                                                        statuses: nextStatuses,
+                                                                        paymentStatus: 'Lunas' as any,
+                                                                        pembayaranDiterima: targetTrx.nilaiProyek,
+                                                                        sisaPembayaran: 0
+                                                                    };
+                                                                    runDbSave(
+                                                                        `Sedang menyimpan pelunasan ${targetTrx.noTrx}...`,
+                                                                        () => syncToSupabase('transactions', updatedTrx, { skipItems: true }),
+                                                                        {
+                                                                            successMessage: `Transaksi ${targetTrx.noTrx} berhasil ditandai Lunas di database.`,
+                                                                            onSuccess: () => {
+                                                                                const latestBase = transactionsRef.current.length > 0 ? transactionsRef.current : transactions;
+                                                                                const nextList = latestBase.map(t => t.id === currentTrx.id ? updatedTrx : t);
+                                                                                transactionsRef.current = nextList;
+                                                                                setTransactions(nextList);
+                                                                                setShowDrawer(null);
+                                                                            }
+                                                                        }
+                                                                    );
                                                                 });
                                                             }}
                                                             className="col-span-2 bg-green-600 hover:bg-green-700 text-white text-[10px] font-black uppercase tracking-widest py-2.5 rounded-lg transition-all shadow-lg shadow-green-100 flex items-center justify-center gap-2"
@@ -13278,10 +13404,8 @@ const DUMMY_PURCHASE_ORDERS: PurchaseOrder[] = [];
                         </p>
                     </div>
                     <button
-                        onClick={() => {
+                        onClick={async () => {
                             if (confirm('Apakah Anda yakin ingin menyalin semua kontak dari seluruh perusahaan lain ke perusahaan ini? Data tidak akan menimpa kontak yang sudah ada.')) {
-                                let importCount = 0;
-                                
                                 // Get current contacts for active company
                                 const activeCompanyCustNames = customers
                                     .filter(c => (c.companyId || c.company_id) === activeCompanyId)
@@ -13309,17 +13433,44 @@ const DUMMY_PURCHASE_ORDERS: PurchaseOrder[] = [];
                                             createdAt: new Date().toISOString()
                                         };
                                         newAddedContacts.push(newContact);
-                                        syncToSupabase('customers', newContact);
-                                        importCount++;
                                     }
                                 });
 
-                                if (newAddedContacts.length > 0) {
-                                    setCustomers(prev => [...prev, ...newAddedContacts]);
-                                    logUserAction('IMPORT_ALL_CONTACTS', `Superadmin mengimport ${importCount} kontak baru dari perusahaan lain`, 'System');
-                                    alert(`Sukses mengcopy ${importCount} kontak ke perusahaan ini.`);
-                                } else {
-                                    alert('Tidak ada kontak baru yang unik ditemukan untuk di-import.');
+                                if (newAddedContacts.length === 0) {
+                                    showSaveToast('error', 'Tidak ada kontak baru yang unik ditemukan untuk di-import.');
+                                    return;
+                                }
+
+                                setSavingState({ active: true, message: `Sedang menyimpan ${newAddedContacts.length} kontak ke database...` });
+                                const savedContacts: any[] = [];
+                                let failedCount = 0;
+                                try {
+                                    const chunkSize = 10;
+                                    for (let idx = 0; idx < newAddedContacts.length; idx += chunkSize) {
+                                        const chunk = newAddedContacts.slice(idx, idx + chunkSize);
+                                        setSavingState({ active: true, message: `Sedang menyimpan kontak ${Math.min(idx + chunk.length, newAddedContacts.length)}/${newAddedContacts.length} ke database...` });
+                                        const results = await Promise.all(chunk.map(c => syncToSupabase('customers', c)));
+                                        results.forEach((res, rIdx) => {
+                                            if (res && res.success) {
+                                                savedContacts.push(chunk[rIdx]);
+                                            } else {
+                                                failedCount++;
+                                            }
+                                        });
+                                    }
+
+                                    if (savedContacts.length > 0) {
+                                        setCustomers(prev => [...prev, ...savedContacts]);
+                                        logUserAction('IMPORT_ALL_CONTACTS', `Superadmin mengimport ${savedContacts.length} kontak baru dari perusahaan lain`, 'System');
+                                    }
+
+                                    if (failedCount === 0) {
+                                        showSaveToast('success', `Berhasil menyimpan ${savedContacts.length} kontak ke database.`);
+                                    } else {
+                                        showSaveToast('error', `${savedContacts.length} kontak tersimpan, ${failedCount} kontak gagal tersimpan ke database.`);
+                                    }
+                                } finally {
+                                    setSavingState({ active: false, message: '' });
                                 }
                             }
                         }}
@@ -13398,11 +13549,17 @@ const DUMMY_PURCHASE_ORDERS: PurchaseOrder[] = [];
                                                         company_id: activeCompanyId,
                                                         createdAt: new Date().toISOString()
                                                     };
-                                                    
-                                                    setCustomers(prev => [...prev, newContact]);
-                                                    syncToSupabase('customers', newContact);
-                                                    logUserAction('IMPORT_CONTACT', `Superadmin mengcopy kontak ${contact.nama} dari ${originComp}`, 'System');
-                                                    alert(`Sukses mengcopy kontak ${contact.nama} ke perusahaan saat ini.`);
+                                                    runDbSave(
+                                                        `Sedang menyimpan kontak ${contact.nama}...`,
+                                                        () => syncToSupabase('customers', newContact),
+                                                        {
+                                                            successMessage: `Kontak ${contact.nama} berhasil di-import dan tersimpan di database.`,
+                                                            onSuccess: () => {
+                                                                setCustomers(prev => [...prev, newContact]);
+                                                                logUserAction('IMPORT_CONTACT', `Superadmin mengcopy kontak ${contact.nama} dari ${originComp}`, 'System');
+                                                            }
+                                                        }
+                                                    );
                                                 }}
                                                 className="px-3.5 py-1.5 bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-xs rounded-lg transition-colors shadow-sm cursor-pointer"
                                             >
@@ -13774,6 +13931,50 @@ const DUMMY_PURCHASE_ORDERS: PurchaseOrder[] = [];
             setActiveModule('Control Panel');
           }}
         />
+      )}
+
+      {/* Global Database Saving Overlay */}
+      {savingState.active && (
+        <div className="fixed inset-0 z-[120] flex items-center justify-center bg-black/50 backdrop-blur-xs p-4">
+          <div className="bg-white rounded-2xl shadow-2xl border border-slate-100 px-6 py-5 flex items-center gap-4 max-w-sm w-full animate-in zoom-in-95 duration-150">
+            <div className="w-11 h-11 rounded-full bg-violet-50 flex items-center justify-center shrink-0">
+              <Loader2 size={22} className="animate-spin text-violet-600" />
+            </div>
+            <div className="min-w-0">
+              <p className="text-sm font-bold text-slate-900">Sedang menyimpan data...</p>
+              <p className="text-xs text-slate-500 mt-0.5 leading-snug">
+                {savingState.message || 'Mohon tunggu hingga perubahan tercatat di database.'}
+              </p>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Global Save Result Toast */}
+      {saveToast && (
+        <div className="fixed top-5 left-1/2 -translate-x-1/2 z-[130] max-w-md w-[calc(100%-2rem)] animate-in fade-in slide-in-from-top-3 duration-200">
+          <div
+            className={`flex items-center gap-3 px-4 py-3 rounded-xl shadow-xl border text-sm font-semibold ${
+              saveToast.type === 'success'
+                ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
+                : 'bg-red-50 border-red-200 text-red-800'
+            }`}
+          >
+            {saveToast.type === 'success' ? (
+              <CheckCircle size={18} className="shrink-0 text-emerald-600" />
+            ) : (
+              <AlertCircle size={18} className="shrink-0 text-red-600" />
+            )}
+            <span className="flex-1 text-xs leading-snug">{saveToast.message}</span>
+            <button
+              onClick={() => setSaveToast(null)}
+              className="p-1 rounded-md hover:bg-black/5 transition-colors shrink-0"
+              aria-label="Tutup notifikasi"
+            >
+              <X size={14} />
+            </button>
+          </div>
+        </div>
       )}
     </div>
   );
