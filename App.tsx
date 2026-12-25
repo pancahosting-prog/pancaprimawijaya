@@ -3313,6 +3313,34 @@ const DUMMY_PURCHASE_ORDERS: PurchaseOrder[] = [];
 
   const hasActiveTransactionFilters = activeTransactionFiltersCount > 0;
 
+  const isContactsView = activeView === 'Contacts';
+
+  const contactSalesOptions = useMemo(() => {
+      const set = new Set<string>();
+      allSalesMembers.forEach(s => { if (s && s.trim()) set.add(s.trim()); });
+      customers
+          .filter(c => c.companyId === activeCompanyId)
+          .forEach(c => { if (c.sales && c.sales.trim()) set.add(c.sales.trim()); });
+      return Array.from(set).sort((a, b) => a.localeCompare(b));
+  }, [allSalesMembers, customers, activeCompanyId]);
+
+  const contactStatusOptions = useMemo(() => {
+      const set = new Set<string>(['Pelanggan Tetap', 'Baru', 'Belum Transaksi']);
+      customers
+          .filter(c => c.companyId === activeCompanyId)
+          .forEach(c => { if (c.leadType && c.leadType.trim()) set.add(c.leadType.trim()); });
+      return Array.from(set);
+  }, [customers, activeCompanyId]);
+
+  const activeContactFiltersCount = useMemo(() => {
+      let count = 0;
+      if (filterSales) count++;
+      if (filterLeadType) count++;
+      return count;
+  }, [filterSales, filterLeadType]);
+
+  const hasActiveContactFilters = activeContactFiltersCount > 0;
+
   // View Data
   const viewData = useMemo(() => {
       let result: any[] = [];
@@ -3325,10 +3353,10 @@ const DUMMY_PURCHASE_ORDERS: PurchaseOrder[] = [];
               const matchesSearch = (c.nama || '').toLowerCase().includes(searchTerm.toLowerCase()) || 
                                    (c.phone || '').includes(searchTerm) || 
                                    (c.email && c.email.toLowerCase().includes(searchTerm.toLowerCase()));
-              const matchesSales = filterSales ? c.sales === filterSales : true;
-              const matchesLead = filterLeadType ? c.leadType === filterLeadType : true;
+              const matchesSales = filterSales ? (c.sales || '').trim() === filterSales : true;
+              const matchesLead = filterLeadType ? (c.leadType || '').trim() === filterLeadType : true;
               return matchesSearch && matchesSales && matchesLead;
-          }).sort((a, b) => a.nama.localeCompare(b.nama));
+          }).sort((a, b) => (a.nama || '').localeCompare(b.nama || ''));
       } else if (activeView === 'Produk') {
           result = products.filter(p => filterByCompany(p) && (p.nama || '').toLowerCase().includes(searchTerm.toLowerCase()));
       } else if (activeView === 'Suppliers') {
@@ -3986,7 +4014,8 @@ const DUMMY_PURCHASE_ORDERS: PurchaseOrder[] = [];
   };
 
   const toggleSelectAll = (data: any[]) => {
-    if (selectedIds.length === data.length) setSelectedIds([]);
+    const allVisibleSelected = data.length > 0 && data.every(d => selectedIds.includes(d.id));
+    if (allVisibleSelected) setSelectedIds([]);
     else setSelectedIds(data.map(d => d.id));
   };
 
@@ -4169,24 +4198,40 @@ const DUMMY_PURCHASE_ORDERS: PurchaseOrder[] = [];
   };
 
   const handleBulkExport = () => {
-    if (selectedIds.length === 0) return;
-    
     let dataToExport: any[] = [];
-    let filename = `Export-${activeView}-${new Date().toISOString().split('T')[0]}.xlsx`;
+    const todayStr = new Date().toISOString().split('T')[0];
+    let filename = `Export-${activeView}-${todayStr}.xlsx`;
 
     if (activeView === 'Contacts') {
-        dataToExport = customers.filter(c => selectedIds.includes(c.id)).map(c => ({
-            'Nama': c.nama,
-            'Kode': c.kode,
-            'Jenis': c.jenis,
-            'Telepon': `${c.phoneCode || ''}${c.phone}`,
-            'Email': c.email,
-            'Alamat': c.alamat,
-            'Sales': c.sales,
-            'Lead Type': c.leadType,
-            'Source': c.source,
-            'NPWP': c.npwp
+        const contactsPool = (viewData as Customer[]);
+        const selectedVisible = contactsPool.filter(c => selectedIds.includes(c.id));
+        const targetContacts = selectedVisible.length > 0 ? selectedVisible : contactsPool;
+        if (targetContacts.length === 0) {
+            alert('Tidak ada data kontak untuk di-export.');
+            return;
+        }
+        const suffixParts: string[] = [];
+        if (filterSales) suffixParts.push(filterSales.replace(/[^a-zA-Z0-9_-]/g, '_'));
+        if (filterLeadType) suffixParts.push(filterLeadType.replace(/[^a-zA-Z0-9_-]/g, '_'));
+        if (suffixParts.length > 0) {
+            filename = `Export-Contacts-${suffixParts.join('-')}-${todayStr}.xlsx`;
+        }
+        dataToExport = targetContacts.map(c => ({
+            'Nama': c.nama || '',
+            'Kode': c.kode || '',
+            'Jenis': c.jenis || '',
+            'Telepon': `${c.phoneCode || ''}${c.phone || ''}`,
+            'Email': c.email || '',
+            'Alamat': c.alamat || '',
+            'Sales': c.sales || '',
+            'Status (Lead Type)': c.leadType || '',
+            'Source': c.source || '',
+            'NPWP': c.npwp || '',
+            'Negara': c.negara || '',
+            'Keterangan': c.keterangan || ''
         }));
+    } else if (selectedIds.length === 0) {
+        return;
     } else if (activeView === 'Produk') {
         dataToExport = products.filter(p => selectedIds.includes(p.id)).map(p => ({
             'Nama': p.nama,
@@ -5478,6 +5523,31 @@ const DUMMY_PURCHASE_ORDERS: PurchaseOrder[] = [];
                                 <ChevronDown size={13} className={`transition-transform duration-200 ${isFilterExpanded ? 'rotate-180' : ''}`} />
                             </button>
                         )}
+
+                        {/* Filter Toggle Button for Contacts */}
+                        {isContactsView && (
+                            <button
+                                type="button"
+                                onClick={() => setIsFilterExpanded(!isFilterExpanded)}
+                                className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md text-xs font-semibold border transition-all cursor-pointer ${
+                                    isFilterExpanded || hasActiveContactFilters
+                                        ? 'bg-violet-600 text-white border-violet-600 shadow-xs ring-1 ring-violet-500/20'
+                                        : 'bg-background hover:bg-accent text-foreground border-input'
+                                }`}
+                                title={isFilterExpanded ? 'Tutup Filter' : 'Buka Filter Kontak'}
+                            >
+                                <Filter size={13} className={isFilterExpanded || hasActiveContactFilters ? 'text-white' : 'text-muted-foreground'} />
+                                <span>Filter</span>
+                                {activeContactFiltersCount > 0 && (
+                                    <span className={`px-1.5 py-0.2 rounded-full text-[10px] font-bold ${
+                                        isFilterExpanded || hasActiveContactFilters ? 'bg-white text-violet-700' : 'bg-primary text-primary-foreground'
+                                    }`}>
+                                        {activeContactFiltersCount}
+                                    </span>
+                                )}
+                                <ChevronDown size={13} className={`transition-transform duration-200 ${isFilterExpanded ? 'rotate-180' : ''}`} />
+                            </button>
+                        )}
                     </div>
 
                     <div className="flex items-center gap-2 flex-wrap">
@@ -5828,6 +5898,132 @@ const DUMMY_PURCHASE_ORDERS: PurchaseOrder[] = [];
                                       setFilterStatus('');
                                       setFilterMonth('');
                                       setFilterYear('');
+                                  }}
+                                  className="text-[11px] text-muted-foreground hover:text-destructive hover:underline cursor-pointer ml-auto flex items-center gap-1"
+                              >
+                                  <RotateCcw size={11} /> Reset Semua
+                              </button>
+                          </div>
+                      )}
+                  </div>
+               )}
+
+               {/* Expandable Filter Panel & Active Badges for Contacts */}
+               {isContactsView && (
+                  <div className="shrink-0">
+                      {isFilterExpanded && (
+                          <div className="bg-card/95 backdrop-blur-xs border-b border-border px-4 py-3 sm:px-6 shadow-xs">
+                              <div className="flex flex-col gap-3">
+                                  <div className="flex items-center justify-between">
+                                      <div className="flex items-center gap-2">
+                                          <Filter size={14} className="text-violet-600 dark:text-violet-400" />
+                                          <span className="text-xs font-bold text-foreground">
+                                              Filter Data Contacts
+                                          </span>
+                                          {activeContactFiltersCount > 0 && (
+                                              <span className="text-[11px] font-medium text-muted-foreground">
+                                                  ({activeContactFiltersCount} filter aktif)
+                                              </span>
+                                          )}
+                                      </div>
+                                      <div className="flex items-center gap-3">
+                                          {hasActiveContactFilters && (
+                                              <button
+                                                  type="button"
+                                                  onClick={() => {
+                                                      setFilterSales('');
+                                                      setFilterLeadType('');
+                                                  }}
+                                                  className="text-xs font-medium text-destructive hover:underline cursor-pointer flex items-center gap-1 transition-colors"
+                                              >
+                                                  <RotateCcw size={12} />
+                                                  Reset Filter
+                                              </button>
+                                          )}
+                                          <button
+                                              type="button"
+                                              onClick={() => setIsFilterExpanded(false)}
+                                              className="text-muted-foreground hover:text-foreground text-xs p-1 rounded hover:bg-accent transition-colors cursor-pointer"
+                                              title="Tutup Filter"
+                                          >
+                                              <X size={14} />
+                                          </button>
+                                      </div>
+                                  </div>
+
+                                  <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
+                                      <div className="space-y-1">
+                                          <label className="text-[11px] font-semibold text-muted-foreground uppercase tracking-wider block">
+                                              Sales
+                                          </label>
+                                          <select
+                                              value={filterSales}
+                                              onChange={(e) => setFilterSales(e.target.value)}
+                                              className="w-full text-xs bg-background border border-input rounded-md px-2.5 py-1.5 text-foreground focus:ring-1 focus:ring-ring focus:outline-none transition-colors"
+                                          >
+                                              <option value="">Semua Sales</option>
+                                              {contactSalesOptions.map((s) => (
+                                                  <option key={s} value={s}>{s}</option>
+                                              ))}
+                                          </select>
+                                      </div>
+
+                                      <div className="space-y-1">
+                                          <label className="text-[11px] font-semibold text-muted-foreground uppercase tracking-wider block">
+                                              Status (Lead Type)
+                                          </label>
+                                          <select
+                                              value={filterLeadType}
+                                              onChange={(e) => setFilterLeadType(e.target.value)}
+                                              className="w-full text-xs bg-background border border-input rounded-md px-2.5 py-1.5 text-foreground focus:ring-1 focus:ring-ring focus:outline-none transition-colors"
+                                          >
+                                              <option value="">Semua Status</option>
+                                              {contactStatusOptions.map((st) => (
+                                                  <option key={st} value={st}>{st}</option>
+                                              ))}
+                                          </select>
+                                      </div>
+                                  </div>
+                              </div>
+                          </div>
+                      )}
+
+                      {hasActiveContactFilters && (
+                          <div className="bg-muted/40 border-b border-border px-4 py-1.5 flex items-center gap-2 flex-wrap text-xs">
+                              <span className="text-[11px] font-semibold text-muted-foreground flex items-center gap-1 shrink-0">
+                                  <Filter size={11} className="text-violet-600 dark:text-violet-400" /> Filter aktif:
+                              </span>
+                              {filterSales && (
+                                  <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-violet-50 text-violet-700 dark:bg-violet-950/40 dark:text-violet-300 border border-violet-200 dark:border-violet-800 text-[11px]">
+                                      Sales: <strong className="font-semibold">{filterSales}</strong>
+                                      <button
+                                          type="button"
+                                          onClick={() => setFilterSales('')}
+                                          className="hover:text-destructive cursor-pointer ml-0.5"
+                                          title="Hapus filter sales"
+                                      >
+                                          <X size={11} />
+                                      </button>
+                                  </span>
+                              )}
+                              {filterLeadType && (
+                                  <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-blue-50 text-blue-700 dark:bg-blue-950/40 dark:text-blue-300 border border-blue-200 dark:border-blue-800 text-[11px]">
+                                      Status: <strong className="font-semibold">{filterLeadType}</strong>
+                                      <button
+                                          type="button"
+                                          onClick={() => setFilterLeadType('')}
+                                          className="hover:text-destructive cursor-pointer ml-0.5"
+                                          title="Hapus filter status"
+                                      >
+                                          <X size={11} />
+                                      </button>
+                                  </span>
+                              )}
+                              <button
+                                  type="button"
+                                  onClick={() => {
+                                      setFilterSales('');
+                                      setFilterLeadType('');
                                   }}
                                   className="text-[11px] text-muted-foreground hover:text-destructive hover:underline cursor-pointer ml-auto flex items-center gap-1"
                               >
@@ -7346,63 +7542,105 @@ const DUMMY_PURCHASE_ORDERS: PurchaseOrder[] = [];
                   /* LIST / TABLE VIEW */
                   <div className={`${isCardView ? 'grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 xl:grid-cols-6 gap-2 md:gap-4' : 'bg-card border border-border shadow-xs rounded-xl overflow-hidden'}`}>
                       {!isCardView && (
-                          <div className="bg-muted/40 border-b border-border px-4 py-2.5 flex items-center justify-between gap-3">
+                          <div className="bg-muted/40 border-b border-border px-4 py-2.5 flex flex-wrap items-center justify-between gap-3">
                               <div className="flex items-center gap-3">
                                   <div 
                                        className="cursor-pointer"
                                        onClick={() => toggleSelectAll(viewData)}
                                   >
-                                      <div className={`w-4 h-4 rounded border flex items-center justify-center transition-colors ${selectedIds.length === viewData.length && viewData.length > 0 ? 'bg-primary border-primary text-primary-foreground' : 'bg-background border-input hover:border-ring'}`}>
-                                          {selectedIds.length === viewData.length && viewData.length > 0 && <Check size={11} strokeWidth={3} />}
+                                      <div className={`w-4 h-4 rounded border flex items-center justify-center transition-colors ${viewData.length > 0 && viewData.every((d: any) => selectedIds.includes(d.id)) ? 'bg-primary border-primary text-primary-foreground' : 'bg-background border-input hover:border-ring'}`}>
+                                          {viewData.length > 0 && viewData.every((d: any) => selectedIds.includes(d.id)) && <Check size={11} strokeWidth={3} />}
                                       </div>
                                   </div>
-                                  <span className="text-[11px] font-medium text-muted-foreground uppercase tracking-wider">Pilih Semua ({selectedIds.length}/{viewData.length})</span>
-                              </div>
-                              {activeView === 'Produk' && (activeModule === 'Purchasing' || activeModule === 'Stocklist') && (
-                                  <button
-                                      type="button"
-                                      onClick={() => {
-                                          setCurrentProd({ satuan: 'Pcs', kode: generateProductCode() } as any);
-                                          setTempStock({ stock: 0, hpp: 0, hargaJual: 0, supplierId: '' });
-                                          setShowDrawer('prod');
-                                      }}
-                                      className="bg-zinc-900 hover:bg-zinc-800 dark:bg-zinc-50 dark:hover:bg-zinc-200 text-zinc-50 dark:text-zinc-900 text-xs font-semibold px-3 py-1.5 rounded-md flex items-center gap-1.5 transition-colors shadow-xs cursor-pointer active:scale-[0.98]"
+                                  <span
+                                      onClick={() => toggleSelectAll(viewData)}
+                                      className="text-[11px] font-medium text-muted-foreground uppercase tracking-wider cursor-pointer select-none"
                                   >
-                                      <Plus size={14} />
-                                      <span>Tambah Produk</span>
-                                  </button>
-                              )}
+                                      Pilih Semua ({viewData.filter((d: any) => selectedIds.includes(d.id)).length}/{viewData.length})
+                                  </span>
+                              </div>
+                              <div className="flex items-center gap-2">
+                                  {activeView === 'Contacts' && (
+                                      <button
+                                          type="button"
+                                          onClick={handleBulkExport}
+                                          disabled={viewData.length === 0}
+                                          className="bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white text-xs font-semibold px-3 py-1.5 rounded-md flex items-center gap-1.5 transition-colors shadow-xs cursor-pointer active:scale-[0.98]"
+                                          title={selectedIds.length > 0 ? 'Export kontak terpilih ke Excel' : 'Export semua kontak hasil filter ke Excel'}
+                                      >
+                                          <Download size={14} />
+                                          <span>
+                                              Export Excel ({viewData.filter((d: any) => selectedIds.includes(d.id)).length > 0 ? viewData.filter((d: any) => selectedIds.includes(d.id)).length : viewData.length})
+                                          </span>
+                                      </button>
+                                  )}
+                                  {activeView === 'Produk' && (activeModule === 'Purchasing' || activeModule === 'Stocklist') && (
+                                      <button
+                                          type="button"
+                                          onClick={() => {
+                                              setCurrentProd({ satuan: 'Pcs', kode: generateProductCode() } as any);
+                                              setTempStock({ stock: 0, hpp: 0, hargaJual: 0, supplierId: '' });
+                                              setShowDrawer('prod');
+                                          }}
+                                          className="bg-zinc-900 hover:bg-zinc-800 dark:bg-zinc-50 dark:hover:bg-zinc-200 text-zinc-50 dark:text-zinc-900 text-xs font-semibold px-3 py-1.5 rounded-md flex items-center gap-1.5 transition-colors shadow-xs cursor-pointer active:scale-[0.98]"
+                                      >
+                                          <Plus size={14} />
+                                          <span>Tambah Produk</span>
+                                      </button>
+                                  )}
+                              </div>
                           </div>
                       )}
                       
                       {/* CARD VIEW FOR MOBILE (Simplified) */}
                       {isCardView && (
-                          <div className="bg-muted/40 border-b border-border px-4 py-2.5 flex items-center justify-between gap-3 col-span-full rounded-lg mb-2">
+                          <div className="bg-muted/40 border-b border-border px-4 py-2.5 flex flex-wrap items-center justify-between gap-3 col-span-full rounded-lg mb-2">
                               <div className="flex items-center gap-3">
                                   <div 
                                        className="cursor-pointer"
                                        onClick={() => toggleSelectAll(viewData)}
                                   >
-                                      <div className={`w-4 h-4 rounded border flex items-center justify-center transition-colors ${selectedIds.length === viewData.length && viewData.length > 0 ? 'bg-primary border-primary text-primary-foreground' : 'bg-background border-input hover:border-ring'}`}>
-                                          {selectedIds.length === viewData.length && viewData.length > 0 && <Check size={11} strokeWidth={3} />}
+                                      <div className={`w-4 h-4 rounded border flex items-center justify-center transition-colors ${viewData.length > 0 && viewData.every((d: any) => selectedIds.includes(d.id)) ? 'bg-primary border-primary text-primary-foreground' : 'bg-background border-input hover:border-ring'}`}>
+                                          {viewData.length > 0 && viewData.every((d: any) => selectedIds.includes(d.id)) && <Check size={11} strokeWidth={3} />}
                                       </div>
                                   </div>
-                                  <span className="text-[11px] font-medium text-muted-foreground uppercase tracking-wider">Pilih Semua ({selectedIds.length}/{viewData.length})</span>
-                              </div>
-                              {activeView === 'Produk' && (activeModule === 'Purchasing' || activeModule === 'Stocklist') && (
-                                  <button
-                                      type="button"
-                                      onClick={() => {
-                                          setCurrentProd({ satuan: 'Pcs', kode: generateProductCode() } as any);
-                                          setTempStock({ stock: 0, hpp: 0, hargaJual: 0, supplierId: '' });
-                                          setShowDrawer('prod');
-                                      }}
-                                      className="bg-zinc-900 hover:bg-zinc-800 dark:bg-zinc-50 dark:hover:bg-zinc-200 text-zinc-50 dark:text-zinc-900 text-xs font-semibold px-3 py-1.5 rounded-md flex items-center gap-1.5 transition-colors shadow-xs cursor-pointer active:scale-[0.98]"
+                                  <span
+                                      onClick={() => toggleSelectAll(viewData)}
+                                      className="text-[11px] font-medium text-muted-foreground uppercase tracking-wider cursor-pointer select-none"
                                   >
-                                      <Plus size={14} />
-                                      <span>Tambah Produk</span>
-                                  </button>
-                              )}
+                                      Pilih Semua ({viewData.filter((d: any) => selectedIds.includes(d.id)).length}/{viewData.length})
+                                  </span>
+                              </div>
+                              <div className="flex items-center gap-2">
+                                  {activeView === 'Contacts' && (
+                                      <button
+                                          type="button"
+                                          onClick={handleBulkExport}
+                                          disabled={viewData.length === 0}
+                                          className="bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white text-xs font-semibold px-3 py-1.5 rounded-md flex items-center gap-1.5 transition-colors shadow-xs cursor-pointer active:scale-[0.98]"
+                                          title={selectedIds.length > 0 ? 'Export kontak terpilih ke Excel' : 'Export semua kontak hasil filter ke Excel'}
+                                      >
+                                          <Download size={14} />
+                                          <span>
+                                              Export Excel ({viewData.filter((d: any) => selectedIds.includes(d.id)).length > 0 ? viewData.filter((d: any) => selectedIds.includes(d.id)).length : viewData.length})
+                                          </span>
+                                      </button>
+                                  )}
+                                  {activeView === 'Produk' && (activeModule === 'Purchasing' || activeModule === 'Stocklist') && (
+                                      <button
+                                          type="button"
+                                          onClick={() => {
+                                              setCurrentProd({ satuan: 'Pcs', kode: generateProductCode() } as any);
+                                              setTempStock({ stock: 0, hpp: 0, hargaJual: 0, supplierId: '' });
+                                              setShowDrawer('prod');
+                                          }}
+                                          className="bg-zinc-900 hover:bg-zinc-800 dark:bg-zinc-50 dark:hover:bg-zinc-200 text-zinc-50 dark:text-zinc-900 text-xs font-semibold px-3 py-1.5 rounded-md flex items-center gap-1.5 transition-colors shadow-xs cursor-pointer active:scale-[0.98]"
+                                      >
+                                          <Plus size={14} />
+                                          <span>Tambah Produk</span>
+                                      </button>
+                                  )}
+                              </div>
                           </div>
                       )}
                       {isCardView ? (
